@@ -1,0 +1,1037 @@
+---
+title: Ubuntu VPS + Telegram Deployment
+sidebarTitle: Ubuntu VPS (Telegram)
+description: Production-grade IronClaw deployment on Ubuntu 20.04+ with PostgreSQL, Telegram bot, and systemd
+---
+
+Complete guide for deploying IronClaw as an always-on personal AI assistant on an Ubuntu VPS with Telegram bot integration. Covers system preparation, building from source, PostgreSQL setup, Telegram channel configuration, systemd service management, and production hardening.
+
+<Note>
+This guide targets Ubuntu 20.04 LTS but works on 22.04 and 24.04 with minimal changes (PostgreSQL version differences are noted). Minimum specs: **2 vCPU, 4 GB RAM, 50 GB SSD**.
+</Note>
+
+---
+
+## Prerequisites
+
+| Requirement | Minimum | Recommended |
+|-------------|---------|-------------|
+| Ubuntu | 20.04 LTS | 22.04+ LTS |
+| RAM | 4 GB | 8 GB |
+| CPU | 2 cores | 4 cores |
+| Disk | 50 GB SSD | 100 GB SSD |
+| Rust | 1.92+ | Latest stable |
+| PostgreSQL | 15+ | 16 |
+
+---
+
+## Phase 1: System Preparation
+
+### 1.1 Update System and Install Build Dependencies
+
+```bash
+sudo apt update && sudo apt upgrade -y
+
+sudo apt install -y \
+  build-essential \
+  pkg-config \
+  libssl-dev \
+  libpq-dev \
+  libclang-dev \
+  git \
+  curl \
+  wget \
+  jq \
+  unzip
+```
+
+### 1.2 Install Rust Toolchain (1.92+)
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+source "$HOME/.cargo/env"
+
+# Verify
+rustc --version   # must be >= 1.92
+cargo --version
+```
+
+If an older version is installed, update:
+
+```bash
+rustup update stable
+```
+
+### 1.3 Add WASM Target and Tools
+
+IronClaw compiles Telegram (and other channels) as WASM components at build time:
+
+```bash
+rustup target add wasm32-wasip2
+cargo install wasm-tools --locked
+```
+
+### 1.4 Install PostgreSQL 15+
+
+<Tabs>
+<Tab title="Ubuntu 20.04 (focal)">
+
+Ubuntu 20.04 ships PostgreSQL 12 by default. Add the official PGDG repository for version 15+:
+
+```bash
+sudo apt install -y gnupg2 lsb-release
+
+# Add PostgreSQL APT repository
+sudo sh -c 'echo "deb http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/pgdg.list'
+curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo gpg --dearmor -o /etc/apt/trusted.gpg.d/postgresql.gpg
+
+sudo apt update
+sudo apt install -y postgresql-16 postgresql-contrib-16 postgresql-16-pgvector
+```
+
+</Tab>
+<Tab title="Ubuntu 22.04+ (jammy/noble)">
+
+```bash
+sudo apt install -y postgresql postgresql-contrib
+
+# Detect version and install pgvector
+PG_MAJOR=$(psql -V | awk '{print $3}' | cut -d. -f1)
+sudo apt install -y "postgresql-${PG_MAJOR}-pgvector"
+```
+
+</Tab>
+</Tabs>
+
+Start and enable PostgreSQL:
+
+```bash
+sudo systemctl enable --now postgresql
+psql --version
+```
+
+### 1.5 Create IronClaw Database
+
+```bash
+sudo -u postgres psql <<'EOF'
+CREATE USER ironclaw WITH PASSWORD 'CHANGE_ME_STRONG_PASSWORD';
+CREATE DATABASE ironclaw OWNER ironclaw;
+\c ironclaw
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+EOF
+```
+
+Verify connectivity:
+
+```bash
+psql "postgres://ironclaw:CHANGE_ME_STRONG_PASSWORD@localhost/ironclaw" -c "SELECT 1;"
+```
+
+<Warning>
+Replace `CHANGE_ME_STRONG_PASSWORD` with a cryptographically random password. Generate one with: `openssl rand -base64 24`
+</Warning>
+
+---
+
+## Phase 2: Build IronClaw from Source
+
+### 2.1 Clone the Repository
+
+```bash
+cd ~
+git clone https://github.com/nearai/ironclaw.git
+cd ironclaw
+```
+
+### 2.2 Build Release Binary
+
+The build compiles the main binary and the Telegram WASM channel automatically via `build.rs`:
+
+```bash
+cargo build --release 2>&1 | tee build.log
+```
+
+<Note>
+First build takes 15–30 minutes on a 2-core VPS due to dependency compilation. Subsequent builds are much faster. Ensure at least 5 GB free in `/tmp` for intermediate artifacts.
+</Note>
+
+Verify the binary:
+
+```bash
+ls -lh target/release/ironclaw
+./target/release/ironclaw --version
+```
+
+### 2.3 Install the Binary
+
+```bash
+sudo cp target/release/ironclaw /usr/local/bin/ironclaw
+sudo chmod 755 /usr/local/bin/ironclaw
+ironclaw --version
+```
+
+### 2.4 Troubleshooting Build Failures
+
+| Error | Fix |
+|-------|-----|
+| `error: linker 'cc' not found` | `sudo apt install -y build-essential` |
+| `failed to find libpq` | `sudo apt install -y libpq-dev` |
+| `openssl/opensslv.h: No such file` | `sudo apt install -y libssl-dev` |
+| `wasm32-wasip2 target not found` | `rustup target add wasm32-wasip2` |
+| `wasm-tools: command not found` | `cargo install wasm-tools --locked` |
+| Disk space errors | Clear `/tmp`, `cargo clean`, ensure 10 GB free |
+| Rust version too old | `rustup update stable` (need 1.92+) |
+
+---
+
+## Phase 3: Initial Configuration
+
+### 3.1 Create System User
+
+```bash
+sudo useradd -m -s /bin/bash -d /home/ironclaw ironclaw
+sudo mkdir -p /home/ironclaw/.ironclaw
+sudo chown -R ironclaw:ironclaw /home/ironclaw/.ironclaw
+```
+
+### 3.2 Bootstrap Environment File
+
+Create the bootstrap `.env` with database connection and core settings:
+
+```bash
+sudo tee /home/ironclaw/.ironclaw/.env > /dev/null <<'EOF'
+# Database
+DATABASE_BACKEND=postgres
+DATABASE_URL=postgres://ironclaw:CHANGE_ME_STRONG_PASSWORD@localhost/ironclaw
+DATABASE_POOL_SIZE=10
+
+# LLM Provider (choose one — see section below)
+# LLM_BACKEND=openai_compatible
+# LLM_BASE_URL=https://openrouter.ai/api/v1
+# LLM_API_KEY=sk-or-...
+# LLM_MODEL=anthropic/claude-sonnet-4
+
+# Telegram
+TELEGRAM_BOT_TOKEN=YOUR_BOT_TOKEN_HERE
+
+# Agent
+AGENT_NAME=ironclaw
+RUST_LOG=ironclaw=info
+
+# Profile
+IRONCLAW_PROFILE=server
+
+# Security — generate with: openssl rand -base64 32
+IRONCLAW_MASTER_KEY=GENERATE_ME
+
+# Gateway (web UI)
+GATEWAY_ENABLED=true
+GATEWAY_HOST=127.0.0.1
+GATEWAY_PORT=3000
+GATEWAY_AUTH_TOKEN=GENERATE_A_RANDOM_TOKEN
+
+# Webhook server
+HTTP_HOST=0.0.0.0
+HTTP_PORT=8080
+
+# Onboard completed marker (set after successful onboard)
+# ONBOARD_COMPLETED=true
+EOF
+
+sudo chmod 600 /home/ironclaw/.ironclaw/.env
+sudo chown ironclaw:ironclaw /home/ironclaw/.ironclaw/.env
+```
+
+### 3.3 Generate Security Keys
+
+```bash
+# Master encryption key
+MASTER_KEY=$(openssl rand -base64 32)
+sudo sed -i "s|IRONCLAW_MASTER_KEY=GENERATE_ME|IRONCLAW_MASTER_KEY=${MASTER_KEY}|" /home/ironclaw/.ironclaw/.env
+
+# Gateway auth token
+GW_TOKEN=$(openssl rand -hex 32)
+sudo sed -i "s|GATEWAY_AUTH_TOKEN=GENERATE_A_RANDOM_TOKEN|GATEWAY_AUTH_TOKEN=${GW_TOKEN}|" /home/ironclaw/.ironclaw/.env
+```
+
+### 3.4 Choose an LLM Provider
+
+Uncomment and configure one provider block in the `.env` file:
+
+<Tabs>
+<Tab title="OpenRouter (300+ models)">
+
+```bash
+LLM_BACKEND=openai_compatible
+LLM_BASE_URL=https://openrouter.ai/api/v1
+LLM_API_KEY=sk-or-your-key-here
+LLM_MODEL=anthropic/claude-sonnet-4
+```
+
+Get an API key at [openrouter.ai/keys](https://openrouter.ai/keys).
+
+</Tab>
+<Tab title="OpenAI Direct">
+
+```bash
+LLM_BACKEND=openai_compatible
+LLM_BASE_URL=https://api.openai.com/v1
+LLM_API_KEY=sk-...
+LLM_MODEL=gpt-4o
+```
+
+</Tab>
+<Tab title="Anthropic Direct">
+
+```bash
+LLM_BACKEND=anthropic
+ANTHROPIC_API_KEY=sk-ant-...
+ANTHROPIC_MODEL=claude-sonnet-4-20250514
+```
+
+</Tab>
+<Tab title="NEAR AI">
+
+```bash
+LLM_BACKEND=nearai
+NEARAI_API_KEY=your-nearai-api-key
+NEARAI_MODEL=Qwen/Qwen3.5-122B-A10B
+```
+
+Get an API key at [cloud.near.ai](https://cloud.near.ai).
+
+</Tab>
+<Tab title="Ollama (Local)">
+
+```bash
+LLM_BACKEND=ollama
+OLLAMA_BASE_URL=http://localhost:11434
+OLLAMA_MODEL=llama3.2
+```
+
+Requires Ollama installed separately: `curl -fsSL https://ollama.com/install.sh | sh`
+
+</Tab>
+</Tabs>
+
+---
+
+## Phase 4: Run the Onboarding Wizard
+
+The wizard initializes the database schema (runs migrations), validates LLM connectivity, and sets up channels:
+
+```bash
+sudo -u ironclaw bash -c 'source ~/.ironclaw/.env && /usr/local/bin/ironclaw onboard'
+```
+
+<Warning>
+**Browser OAuth is unavailable on headless VPS.** When prompted for NEAR AI authentication, choose the API key option or use a provider that uses simple API keys (OpenRouter, OpenAI, Anthropic).
+</Warning>
+
+### Wizard Steps
+
+1. **Database** — Select PostgreSQL, confirm the connection string
+2. **Security** — Select "Environment Variable" (master key already set in `.env`)
+3. **Inference Provider** — Select your configured provider
+4. **Model Selection** — Choose from available models
+5. **Embeddings** — Enable if your provider supports it (recommended for memory search)
+6. **Channels** — Install Telegram (see Phase 5)
+7. **Extensions** — Install desired tools (web_search, etc.)
+8. **Heartbeat** — Enable for proactive periodic tasks
+
+After onboarding completes, verify the database schema:
+
+```bash
+psql "postgres://ironclaw:CHANGE_ME_STRONG_PASSWORD@localhost/ironclaw" -c "\dt"
+```
+
+You should see tables like `conversations`, `agent_jobs`, `workspace_documents`, `secrets`, `settings`, etc.
+
+---
+
+## Phase 5: Telegram Bot Setup
+
+### 5.1 Create a Bot with BotFather
+
+1. Open Telegram and search for [@BotFather](https://t.me/BotFather)
+2. Send `/newbot`
+3. Choose a display name (e.g., "My IronClaw Agent")
+4. Choose a username ending in `bot` (e.g., `my_ironclaw_bot`)
+5. Copy the bot token (format: `123456789:ABCdefGhIJKlmNoPQRsTUVwxyZ`)
+
+### 5.2 Configure the Token
+
+```bash
+# Update the .env file
+sudo sed -i "s|TELEGRAM_BOT_TOKEN=YOUR_BOT_TOKEN_HERE|TELEGRAM_BOT_TOKEN=123456789:ABCdefGhIJKlmNoPQRsTUVwxyZ|" /home/ironclaw/.ironclaw/.env
+```
+
+### 5.3 Install the Telegram Channel
+
+If you did not install Telegram during the onboard wizard, run:
+
+```bash
+sudo -u ironclaw bash -c 'source ~/.ironclaw/.env && /usr/local/bin/ironclaw onboard --step channels'
+```
+
+Select Telegram from the channel list and enter your bot token when prompted.
+
+### 5.4 Choose Webhook vs Polling
+
+IronClaw's Telegram channel supports two delivery modes:
+
+<Tabs>
+<Tab title="Webhook (Recommended for Production)">
+
+Webhooks require a public HTTPS URL. IronClaw supports built-in tunnel providers:
+
+**Option A: ngrok (easiest)**
+
+```bash
+# Install ngrok
+curl -sSL https://ngrok-agent.s3.amazonaws.com/ngrok-v3-stable-linux-amd64.tgz | sudo tar xz -C /usr/local/bin
+ngrok config add-authtoken YOUR_NGROK_TOKEN
+```
+
+Add to `.env`:
+```bash
+TUNNEL_PROVIDER=ngrok
+TUNNEL_NGROK_AUTH_TOKEN=YOUR_NGROK_TOKEN
+```
+
+**Option B: Cloudflare Tunnel (free, production-grade)**
+
+```bash
+curl -L https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb -o cloudflared.deb
+sudo dpkg -i cloudflared.deb
+cloudflared tunnel login
+cloudflared tunnel create ironclaw
+```
+
+Add to `.env`:
+```bash
+TUNNEL_PROVIDER=cloudflare
+```
+
+**Option C: Custom domain with reverse proxy**
+
+If you have a domain with SSL configured (Caddy/nginx), set:
+```bash
+TUNNEL_PROVIDER=custom
+TUNNEL_URL=https://your-domain.com
+```
+
+IronClaw will register the webhook at `https://your-domain.com/webhook/telegram` with Telegram's API automatically on startup.
+
+</Tab>
+<Tab title="Polling (No Public URL Required)">
+
+If you cannot expose a public URL, use long-polling mode. Edit `~/.ironclaw/channels/telegram.capabilities.json` after first install:
+
+```json
+{
+  "polling_enabled": true,
+  "poll_interval_ms": 30000,
+  "webhook_enabled": false
+}
+```
+
+Or set in `.env` before onboarding:
+```bash
+# No tunnel needed for polling mode
+TUNNEL_PROVIDER=none
+```
+
+The Telegram channel will default to polling when no tunnel is configured.
+
+</Tab>
+</Tabs>
+
+### 5.5 Verify Bot Token
+
+```bash
+curl -s "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/getMe" | jq .
+```
+
+Expected: `"ok": true` with your bot's username and ID.
+
+### 5.6 Telegram DM Policy and Pairing
+
+By default, the Telegram channel uses **pairing mode** — the first time someone messages your bot, they receive a pairing code that must be approved:
+
+```bash
+ironclaw pairing approve telegram <PAIRING_CODE>
+```
+
+Alternative policies (set in `~/.ironclaw/channels/telegram.capabilities.json`):
+
+| Policy | Behavior |
+|--------|----------|
+| `pairing` (default) | Requires CLI approval for each new user |
+| `open` | Anyone can message the bot |
+| `allowlist` | Only user IDs in `allow_from` can interact |
+
+For a personal single-user bot, after pairing you can switch to `allowlist` with your Telegram user ID.
+
+---
+
+## Phase 6: Systemd Service
+
+### 6.1 Create the Service Unit
+
+```bash
+sudo tee /etc/systemd/system/ironclaw.service > /dev/null <<'EOF'
+[Unit]
+Description=IronClaw AI Assistant
+Documentation=https://docs.ironclaw.ai
+After=network-online.target postgresql.service
+Wants=network-online.target
+Requires=postgresql.service
+
+[Service]
+Type=simple
+User=ironclaw
+Group=ironclaw
+WorkingDirectory=/home/ironclaw
+EnvironmentFile=/home/ironclaw/.ironclaw/.env
+Environment="PATH=/usr/local/bin:/usr/bin:/bin"
+Environment="HOME=/home/ironclaw"
+Environment="CLI_ENABLED=false"
+ExecStart=/usr/local/bin/ironclaw run
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+
+# Security hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/ironclaw/.ironclaw /home/ironclaw
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ironclaw
+
+[Install]
+WantedBy=multi-user.target
+EOF
+```
+
+### 6.2 Enable and Start
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable ironclaw
+sudo systemctl start ironclaw
+```
+
+### 6.3 Verify Startup
+
+```bash
+# Check status
+sudo systemctl status ironclaw
+
+# Follow live logs
+sudo journalctl -u ironclaw -f --output=short-iso
+
+# Check for errors in last 5 minutes
+sudo journalctl -u ironclaw --since "5 min ago" --priority=err
+```
+
+Expected log output includes:
+- `IronClaw v0.28.x starting`
+- `Database connected`
+- `Telegram channel started` (or `polling started`)
+- `Gateway listening on 127.0.0.1:3000`
+
+---
+
+## Phase 7: Production Hardening
+
+### 7.1 Firewall (UFW)
+
+```bash
+sudo apt install -y ufw
+
+# Default policies
+sudo ufw default deny incoming
+sudo ufw default allow outgoing
+
+# Allow SSH (critical — do this first)
+sudo ufw allow 22/tcp
+
+# Allow HTTPS (for reverse proxy / webhooks)
+sudo ufw allow 443/tcp
+
+# Allow HTTP for Let's Encrypt challenges
+sudo ufw allow 80/tcp
+
+# Block PostgreSQL from external access
+sudo ufw deny 5432/tcp
+
+# Block internal orchestrator port
+sudo ufw deny 50051/tcp
+
+# Enable
+sudo ufw enable
+sudo ufw status verbose
+```
+
+<Warning>
+**Never expose port 5432 (PostgreSQL) or 50051 (orchestrator) externally.** These should only be accessible from localhost.
+</Warning>
+
+### 7.2 Reverse Proxy with Caddy (HTTPS)
+
+Caddy provides automatic TLS certificate management:
+
+```bash
+sudo apt install -y debian-keyring debian-archive-keyring apt-transport-https
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | sudo gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | sudo tee /etc/apt/sources.list.d/caddy-stable.list
+sudo apt update && sudo apt install -y caddy
+```
+
+Configure:
+
+```bash
+sudo tee /etc/caddy/Caddyfile > /dev/null <<'EOF'
+your-domain.com {
+    # Web Gateway UI
+    reverse_proxy /api/* localhost:3000
+    reverse_proxy /ws/* localhost:3000
+    reverse_proxy /auth/* localhost:3000
+    reverse_proxy / localhost:3000
+
+    # Telegram webhook (route through to IronClaw's webhook server)
+    reverse_proxy /webhook/telegram localhost:8080
+}
+EOF
+
+sudo systemctl enable --now caddy
+```
+
+If using a custom domain with Caddy as the tunnel endpoint, set in `.env`:
+```bash
+TUNNEL_PROVIDER=custom
+TUNNEL_URL=https://your-domain.com
+```
+
+### 7.3 Database Backups
+
+```bash
+sudo tee /etc/cron.daily/ironclaw-backup > /dev/null <<'EOF'
+#!/bin/bash
+BACKUP_DIR="/var/backups/ironclaw"
+mkdir -p "$BACKUP_DIR"
+TIMESTAMP=$(date +%Y%m%d_%H%M%S)
+sudo -u postgres pg_dump ironclaw | gzip > "$BACKUP_DIR/ironclaw_${TIMESTAMP}.sql.gz"
+# Keep last 30 days
+find "$BACKUP_DIR" -name "*.sql.gz" -mtime +30 -delete
+EOF
+
+sudo chmod 755 /etc/cron.daily/ironclaw-backup
+```
+
+### 7.4 Log Rotation
+
+```bash
+sudo tee /etc/logrotate.d/ironclaw > /dev/null <<'EOF'
+/var/log/ironclaw/*.log {
+    daily
+    rotate 14
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0640 ironclaw ironclaw
+}
+EOF
+```
+
+### 7.5 Swap Space (if RAM < 8 GB)
+
+```bash
+sudo fallocate -l 4G /swapfile
+sudo chmod 600 /swapfile
+sudo mkswap /swapfile
+sudo swapon /swapfile
+echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+```
+
+---
+
+## Phase 8: Verification and Testing
+
+### 8.1 Service Health Check
+
+```bash
+# Service running
+sudo systemctl is-active ironclaw
+
+# Database accessible
+sudo -u ironclaw psql "postgres://ironclaw:CHANGE_ME_STRONG_PASSWORD@localhost/ironclaw" -c "SELECT COUNT(*) FROM settings;"
+
+# Gateway responding
+curl -s http://localhost:3000/health || echo "Gateway not exposed or auth required"
+```
+
+### 8.2 Telegram Bot Test
+
+1. Open Telegram, find your bot by username
+2. Send `/start`
+3. If using pairing mode, copy the pairing code from the bot's response
+4. On the server: `sudo -u ironclaw ironclaw pairing approve telegram <CODE>`
+5. Send a natural language message: "Hello, what can you do?"
+6. Verify the bot responds within a few seconds
+
+### 8.3 Built-in Diagnostics
+
+```bash
+sudo -u ironclaw ironclaw doctor
+```
+
+This runs connectivity checks for the database, LLM provider, and configured channels.
+
+### 8.4 Manual Diagnostics Script
+
+```bash
+tee /home/ironclaw/diagnose.sh > /dev/null <<'SCRIPT'
+#!/bin/bash
+echo "=== IronClaw Diagnostics ==="
+echo ""
+echo "1. Service Status:"
+systemctl status ironclaw --no-pager | head -10
+echo ""
+echo "2. Database:"
+psql "$DATABASE_URL" -c "SELECT 1;" > /dev/null 2>&1 && echo "  Connected" || echo "  FAILED"
+echo ""
+echo "3. Telegram Bot:"
+curl -s "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/getMe" | jq -r '.ok // "FAILED"'
+echo ""
+echo "4. Recent Errors (last 20):"
+journalctl -u ironclaw --priority=err --since "1 hour ago" --no-pager | tail -20
+echo ""
+echo "5. Resource Usage:"
+ps aux | grep '[i]ronclaw' | awk '{print "  PID:", $2, "CPU:", $3"%", "MEM:", $4"%", "RSS:", $6"KB"}'
+echo ""
+echo "6. Disk:"
+df -h /home/ironclaw | tail -1
+SCRIPT
+
+chmod +x /home/ironclaw/diagnose.sh
+chown ironclaw:ironclaw /home/ironclaw/diagnose.sh
+```
+
+---
+
+## Phase 9: Monitoring and Auto-Recovery
+
+### 9.1 Health Check Cron
+
+```bash
+sudo tee /etc/cron.d/ironclaw-health > /dev/null <<'EOF'
+# Check every 5 minutes, restart if down
+*/5 * * * * root systemctl is-active --quiet ironclaw || systemctl restart ironclaw
+EOF
+```
+
+### 9.2 Watchdog Timer (systemd)
+
+Add to the `[Service]` section of the unit file for process-level health monitoring:
+
+```ini
+WatchdogSec=60s
+```
+
+### 9.3 Telegram Notification on Failure
+
+```bash
+sudo tee /usr/local/bin/ironclaw-notify-failure > /dev/null <<'SCRIPT'
+#!/bin/bash
+# Called by systemd OnFailure= — sends Telegram alert
+BOT_TOKEN="YOUR_MONITORING_BOT_TOKEN"
+CHAT_ID="YOUR_TELEGRAM_USER_ID"
+MSG="⚠️ IronClaw service failed on $(hostname) at $(date -Iseconds)"
+curl -s -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
+  -d "chat_id=${CHAT_ID}" -d "text=${MSG}" > /dev/null
+SCRIPT
+
+sudo chmod 755 /usr/local/bin/ironclaw-notify-failure
+```
+
+Add a failure notification unit:
+
+```bash
+sudo tee /etc/systemd/system/ironclaw-failure-notify.service > /dev/null <<'EOF'
+[Unit]
+Description=IronClaw Failure Notification
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ironclaw-notify-failure
+EOF
+
+# Add to ironclaw.service [Unit] section:
+# OnFailure=ironclaw-failure-notify.service
+```
+
+---
+
+## Troubleshooting
+
+### Service Won't Start
+
+```bash
+# Check detailed error
+sudo journalctl -u ironclaw -n 50 --no-pager
+
+# Common causes:
+# 1. Database unreachable
+sudo systemctl status postgresql
+psql "$DATABASE_URL" -c "SELECT 1;"
+
+# 2. Port already in use
+sudo ss -tlnp | grep -E '(3000|8080)'
+
+# 3. Permission denied
+ls -la /home/ironclaw/.ironclaw/.env
+sudo -u ironclaw /usr/local/bin/ironclaw --version
+
+# 4. PID lock stale
+sudo rm -f /home/ironclaw/.ironclaw/ironclaw.pid
+```
+
+### Telegram Bot Not Responding
+
+| Symptom | Diagnosis | Fix |
+|---------|-----------|-----|
+| No response at all | Token invalid | Verify with `curl .../getMe`, get new token from @BotFather |
+| "Pairing required" | DM policy is `pairing` | Run `ironclaw pairing approve telegram <CODE>` |
+| Webhook timeout | No public URL | Switch to polling or configure tunnel |
+| Delayed responses | LLM provider slow | Check `journalctl` for timeout errors, try a faster model |
+| 403 from Telegram API | Token revoked | Get new token from @BotFather, update `.env`, restart |
+
+### Database Issues
+
+```bash
+# Check if PostgreSQL is running
+sudo systemctl status postgresql
+
+# Check user exists
+sudo -u postgres psql -c "\du" | grep ironclaw
+
+# Check database exists
+sudo -u postgres psql -c "\l" | grep ironclaw
+
+# Check extensions
+sudo -u postgres psql -d ironclaw -c "\dx"
+
+# Reset if needed
+sudo -u postgres psql -c "DROP DATABASE ironclaw;"
+sudo -u postgres psql -c "CREATE DATABASE ironclaw OWNER ironclaw;"
+sudo -u postgres psql -d ironclaw -c "CREATE EXTENSION IF NOT EXISTS vector;"
+```
+
+### Build Issues After Update
+
+```bash
+cd ~/ironclaw
+git pull
+cargo clean
+rustup update stable
+rustup target add wasm32-wasip2
+cargo build --release
+sudo cp target/release/ironclaw /usr/local/bin/ironclaw
+sudo systemctl restart ironclaw
+```
+
+---
+
+## Updating IronClaw
+
+### From Source
+
+```bash
+cd ~/ironclaw
+git fetch origin
+git pull origin main
+cargo build --release
+sudo systemctl stop ironclaw
+sudo cp target/release/ironclaw /usr/local/bin/ironclaw
+sudo systemctl start ironclaw
+sudo journalctl -u ironclaw -f  # watch for migration logs
+```
+
+Database migrations run automatically on startup via refinery.
+
+### From Release Binary
+
+```bash
+curl --proto '=https' --tlsv1.2 -LsSf \
+  https://github.com/nearai/ironclaw/releases/latest/download/ironclaw-installer.sh | sh
+sudo systemctl restart ironclaw
+```
+
+---
+
+## Maintenance Schedule
+
+### Weekly
+
+- Review logs: `journalctl -u ironclaw --since "1 week ago" --priority=warning`
+- Check disk space: `df -h`
+- Verify backups: `ls -la /var/backups/ironclaw/`
+
+### Monthly
+
+- Update Rust: `rustup update`
+- Security audit: `cargo audit` (install with `cargo install cargo-audit`)
+- Rotate gateway auth token
+- Review PostgreSQL performance: `sudo -u postgres psql ironclaw -c "SELECT * FROM pg_stat_activity;"`
+
+### Quarterly
+
+- Update IronClaw from upstream
+- Test disaster recovery (restore from backup)
+- Review and update LLM model selection
+- Rotate database password
+
+---
+
+## Configuration Reference
+
+### Key Environment Variables
+
+| Variable | Required | Default | Description |
+|----------|----------|---------|-------------|
+| `DATABASE_URL` | Yes | — | PostgreSQL connection string |
+| `DATABASE_BACKEND` | No | `postgres` | `postgres` or `libsql` |
+| `DATABASE_POOL_SIZE` | No | `30` | Connection pool size (use 5–10 for single-user) |
+| `LLM_BACKEND` | Yes | `nearai` | Provider: `openai_compatible`, `anthropic`, `nearai`, `ollama` |
+| `LLM_MODEL` | Depends | — | Model identifier (provider-specific) |
+| `LLM_API_KEY` | Depends | — | API key for the LLM provider |
+| `TELEGRAM_BOT_TOKEN` | For Telegram | — | Bot token from @BotFather |
+| `TUNNEL_PROVIDER` | For webhooks | `none` | `ngrok`, `cloudflare`, `tailscale`, `custom`, `none` |
+| `TUNNEL_URL` | For custom | — | Public URL when using custom tunnel |
+| `IRONCLAW_MASTER_KEY` | Yes (headless) | — | Base64-encoded 32-byte encryption key |
+| `IRONCLAW_PROFILE` | No | — | `server`, `local`, `local-sandbox` |
+| `GATEWAY_ENABLED` | No | `true` | Enable web UI |
+| `GATEWAY_HOST` | No | `127.0.0.1` | Gateway bind address |
+| `GATEWAY_PORT` | No | `3000` | Gateway port |
+| `GATEWAY_AUTH_TOKEN` | For web UI | — | Bearer token for gateway access |
+| `RUST_LOG` | No | `ironclaw=info` | Log level filter |
+| `CLI_ENABLED` | No | `true` | Set to `false` for daemon mode |
+| `HEARTBEAT_ENABLED` | No | `false` | Proactive periodic execution |
+
+### Telegram Channel Config
+
+After installation, the channel config lives at `~/.ironclaw/channels/telegram.capabilities.json`:
+
+```json
+{
+  "bot_username": "my_ironclaw_bot",
+  "owner_id": null,
+  "respond_to_all_group_messages": false,
+  "webhook_enabled": true,
+  "polling_enabled": false,
+  "poll_interval_ms": 30000,
+  "dm_policy": "pairing",
+  "allow_from": []
+}
+```
+
+### Deployment Profiles
+
+IronClaw ships with predefined profiles in `profiles/`:
+
+| Profile | Use Case |
+|---------|----------|
+| `local` | Desktop, single-user, libSQL |
+| `local-sandbox` | Desktop with Docker sandbox |
+| `server` | VPS, PostgreSQL, Docker sandbox, heartbeat |
+| `server-multitenant` | Multi-user deployment |
+
+Set via `IRONCLAW_PROFILE=server` in your `.env`.
+
+---
+
+## Security Checklist
+
+- [ ] PostgreSQL password is randomly generated (not a default)
+- [ ] `.env` file permissions are `600` (owner read/write only)
+- [ ] UFW is enabled with only required ports open
+- [ ] Gateway is behind a reverse proxy with TLS
+- [ ] Gateway auth token is set and randomly generated
+- [ ] `IRONCLAW_MASTER_KEY` is unique and securely stored
+- [ ] PostgreSQL only listens on localhost
+- [ ] SSH uses key-based authentication (password auth disabled)
+- [ ] Automatic security updates are enabled (`unattended-upgrades`)
+- [ ] Database backups are running and verified
+- [ ] Telegram webhook secret is configured (if using webhooks)
+- [ ] Fail2ban is configured for SSH and optionally for the gateway
+
+---
+
+## Architecture Overview
+
+```
+┌─────────────────────────────────────────────────────────┐
+│                      Ubuntu VPS                          │
+│                                                         │
+│  ┌──────────┐     ┌─────────────────────────────────┐  │
+│  │  Caddy   │────▶│         IronClaw Binary          │  │
+│  │ (HTTPS)  │     │                                  │  │
+│  └──────────┘     │  ┌─────────┐  ┌──────────────┐  │  │
+│       ▲           │  │ Gateway │  │  Webhook Srv │  │  │
+│       │           │  │ :3000   │  │  :8080       │  │  │
+│  ┌────┴────┐      │  └─────────┘  └──────────────┘  │  │
+│  │Internet │      │        │              │          │  │
+│  └─────────┘      │  ┌─────┴──────────────┴──────┐  │  │
+│                   │  │       Agent Core           │  │  │
+│  ┌──────────┐     │  │  (sessions, tools, LLM)   │  │  │
+│  │Telegram  │◀───▶│  └───────────────────────────┘  │  │
+│  │  API     │     │        │                         │  │
+│  └──────────┘     │  ┌─────┴─────┐  ┌───────────┐  │  │
+│                   │  │ PostgreSQL │  │  Telegram  │  │  │
+│                   │  │  (local)   │  │   WASM    │  │  │
+│                   │  └───────────┘  └───────────┘  │  │
+│                   └─────────────────────────────────┘  │
+└─────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Quick Start (TL;DR)
+
+For experienced administrators, here's the condensed version:
+
+```bash
+# System deps
+sudo apt update && sudo apt install -y build-essential pkg-config libssl-dev libpq-dev libclang-dev git curl
+
+# Rust
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && source ~/.cargo/env
+rustup target add wasm32-wasip2 && cargo install wasm-tools --locked
+
+# PostgreSQL
+sudo apt install -y postgresql postgresql-contrib
+PG_MAJOR=$(psql -V | awk '{print $3}' | cut -d. -f1)
+sudo apt install -y "postgresql-${PG_MAJOR}-pgvector"
+sudo -u postgres psql -c "CREATE USER ironclaw WITH PASSWORD '$(openssl rand -base64 24)'; CREATE DATABASE ironclaw OWNER ironclaw;"
+sudo -u postgres psql -d ironclaw -c "CREATE EXTENSION IF NOT EXISTS vector;"
+
+# Build
+git clone https://github.com/nearai/ironclaw.git && cd ironclaw
+cargo build --release
+sudo cp target/release/ironclaw /usr/local/bin/
+
+# Configure & run
+ironclaw onboard
+ironclaw  # starts agent with TUI
+```
